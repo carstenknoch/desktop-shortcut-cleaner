@@ -71,6 +71,8 @@ Get-ScheduledTask -TaskName 'Desktop Shortcut Cleaner*' | Get-ScheduledTaskInfo 
 
    LastTaskResult should be 0 after a successful run.
 
+**After installation:** the downloaded/extracted release folder is only the temporary installation source. The installer copies the script into `%LOCALAPPDATA%\DesktopShortcutCleaner` (Personal) or `%ProgramFiles%\DesktopShortcutCleaner` (Public). Scheduled tasks and Installed Apps uninstallation reference those installed copies, not Downloads. After verification, you can delete the ZIP and extracted folder. If you ever need the standalone recovery commands after uninstalling, simply download the corresponding release again.
+
 The install command captures existing shortcut names as exceptions, then registers the two native event triggers. Subsequent installs preserve the existing allowlist, logs and quarantine, replace the script and refresh the same tasks in place. Version 1.0.2 replaces the v1.0.1 custom launcher with the native Windows PowerShell action; any previous unused launcher is not invoked. No new executable is built or distributed. Version 1.0.3 also registers each installed scope in Windows Settings. Rerun Install to upgrade without changing the existing allowlist or quarantine.
 
 The scheduled action requests RemoteSigned for that one PowerShell process. If your system's application-control or PowerShell policy blocks this script, stop and consult the administrator rather than bypass the protection. The installer does not change any signing, antivirus, application-control or machine-level execution policy.
