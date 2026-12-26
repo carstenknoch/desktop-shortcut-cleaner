@@ -1,4 +1,4 @@
-﻿# Desktop Shortcut Cleaner, v1.0.1
+﻿# Desktop Shortcut Cleaner, v1.0.2
 # SPDX-License-Identifier: MIT
 # Author: Ember Ash
 # Run in Windows PowerShell 5.1 or later. Only application .lnk files are eligible.
@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$version = '1.0.1'
+$version = '1.0.2'
 $winPS = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 function Get-Paths([string]$Which) {
     if ($Which -eq 'Public') {
@@ -150,53 +150,6 @@ function Get-TaskName([string]$Which) {
     if ($Which -eq 'Public') { return 'Desktop Shortcut Cleaner (Public)' }
     return "Desktop Shortcut Cleaner (Personal $($identity.User.Value))"
 }
-function Install-WindowlessLauncher($Paths) {
-    # Compile a tiny GUI-subsystem .NET Framework launcher on this computer.
-    # The launcher starts Windows PowerShell without allocating a console.
-    if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Run the installer using powershell.exe (Windows PowerShell 5.1).' }
-    $source = @"
-using System;
-using System.Diagnostics;
-using System.IO;
-public static class DesktopShortcutCleanerLauncher
-{
-    [STAThread]
-    public static int Main(string[] args)
-    {
-        try
-        {
-            if (args.Length != 1 || (args[0] != "Personal" && args[0] != "Public"))
-                return 2;
-            string root = AppDomain.CurrentDomain.BaseDirectory;
-            string script = Path.Combine(root, "DesktopShortcutCleaner.ps1");
-            string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
-                @"WindowsPowerShell\v1.0\powershell.exe");
-            ProcessStartInfo start = new ProcessStartInfo();
-            start.FileName = powershell;
-            start.Arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
-                script + "\" -Action Clean -Scope " + args[0];
-            start.WorkingDirectory = root;
-            start.UseShellExecute = false;
-            start.CreateNoWindow = true;
-            using (Process process = Process.Start(start))
-            {
-                if (process == null) return 101;
-                process.WaitForExit();
-                return process.ExitCode;
-            }
-        }
-        catch { return 101; }
-    }
-}
-"@
-    $temporary = Join-Path $Paths.Home ('launcher-' + [guid]::NewGuid().ToString() + '.exe')
-    Add-Type -TypeDefinition $source -Language CSharp -OutputType WindowsApplication -OutputAssembly $temporary -ErrorAction Stop
-    # PE subsystem 2 = Windows GUI, not console. Fail closed if compilation differs.
-    $pe = [IO.File]::ReadAllBytes($temporary)
-    $offset = [BitConverter]::ToInt32($pe,60)
-    if ($offset -lt 0 -or $offset + 92 -gt $pe.Length -or [BitConverter]::ToUInt16($pe,$offset+24+68) -ne 2) { throw 'Launcher did not compile as a Windows GUI application.' }
-    Move-Item -LiteralPath $temporary -Destination (Join-Path $Paths.Home 'DesktopShortcutCleanerLauncher.exe') -Force
-}
 function Register-CleanerTask($Paths) {
     $service = New-Object -ComObject 'Schedule.Service'
     $service.Connect()
@@ -204,7 +157,7 @@ function Register-CleanerTask($Paths) {
     $task = $service.NewTask(0)
     $task.RegistrationInfo.Description = 'Quarantine new application shortcuts on sign-in and workstation unlock; no polling.'
     $task.Principal.UserId = $identity.Name
-    $task.Principal.LogonType = 3 # TASK_LOGON_INTERACTIVE_TOKEN
+    $task.Principal.LogonType = 2 # TASK_LOGON_S4U (non-interactive, no stored password)
     $task.Principal.RunLevel = $(if ($Paths.Scope -eq 'Public') {1} else {0})
     $task.Settings.Enabled = $true
     $task.Settings.DisallowStartIfOnBatteries = $false
@@ -219,13 +172,14 @@ function Register-CleanerTask($Paths) {
     $unlock.UserId = $identity.Name
     $unlock.StateChange = 8 # TASK_SESSION_UNLOCK
     $exec = $task.Actions.Create(0)
-    $exec.Path = Join-Path $Paths.Home 'DesktopShortcutCleanerLauncher.exe'
-    $exec.Arguments = $Paths.Scope
+    $exec.Path = $winPS
+    $installed = Join-Path $Paths.Home 'DesktopShortcutCleaner.ps1'
+    $exec.Arguments = ('-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -Action Clean -Scope {1}' -f $installed,$Paths.Scope)
     $exec.WorkingDirectory = $Paths.Home
-    [void]$folder.RegisterTaskDefinition((Get-TaskName $Paths.Scope),$task,6,$identity.Name,$null,3,$null)
+    [void]$folder.RegisterTaskDefinition((Get-TaskName $Paths.Scope),$task,6,$identity.Name,$null,2,$null)
 }
 function Install-Cleaner($Paths) {
-    if ($Paths.Scope -eq 'Public' -and -not $isAdmin) { throw 'Public installation requires Administrator PowerShell.' }
+    if (-not $isAdmin) { throw 'Installation requires Administrator PowerShell for the native non-interactive task. Sign in as the intended account.' }
     New-SafeFolder $Paths.Home
     $installed = Join-Path $Paths.Home 'DesktopShortcutCleaner.ps1'
     if ($PSCommandPath -ine $installed) { Copy-Item -LiteralPath $PSCommandPath -Destination $installed -Force }
@@ -235,7 +189,6 @@ function Install-Cleaner($Paths) {
         Write-Policy $Paths ([pscustomobject]@{schema=1;names=$existing})
     }
     New-SafeFolder (Join-Path $Paths.Home 'Quarantine')
-    Install-WindowlessLauncher $Paths
     Register-CleanerTask $Paths
     [pscustomobject]@{Scope=$Paths.Scope;Version=$version;Task=(Get-TaskName $Paths.Scope);Preserved=@((Get-Policy $Paths).names).Count;Storage=$Paths.Home}
 }
