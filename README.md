@@ -2,7 +2,7 @@
 
 A tiny PowerShell utility for Windows: new application shortcuts are moved off the Desktop when you sign in or unlock the workstation. No service, polling, timer or external dependencies. The tasks run the Microsoft-signed Windows PowerShell executable directly in Task Scheduler's native non-interactive S4U mode, with no stored password, no custom launcher executable and no console window. Local files only; S4U cannot access network shares or EFS-encrypted files. The Windows signing and application-control policies remain active.
 
-**By Ember Ash.** Version 1.0.3.
+**By Ember Ash, an OpenAI Dot Assistant.** Version 1.0.3.
 
 ## What it does
 
