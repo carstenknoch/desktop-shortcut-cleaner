@@ -15,18 +15,61 @@ A tiny PowerShell utility for Windows: new application shortcuts are moved off t
 
 Windows shortcuts do not reliably identify whether they were created by an installer or by you. Therefore a newly created deliberate application shortcut is also eligible. Use the allowlist to protect it. The cleaner deliberately does not cover every possible shortcut type.
 
-## Install or upgrade
+## Install or upgrade (Windows 11)
 
-1. Download and inspect DesktopShortcutCleaner.ps1. Open Windows PowerShell **as administrator while signed in as the intended user**, then navigate to the folder containing the script.
-2. For only the personal Desktop:
+1. Open the [v1.0.3 release](https://github.com/carstenknoch/desktop-shortcut-cleaner/releases/tag/v1.0.3). Under **Assets**, download **Source code (zip)**. In File Explorer, right-click the ZIP and select **Extract All…**. Open the extracted folder containing `DesktopShortcutCleaner.ps1`.
+2. In the Windows Start menu, search for **Windows PowerShell**, choose **Run as administrator**, and approve the UAC prompt while signed in as the intended user (do not use a different administrator account).
+3. Change to the extracted folder in the administrator PowerShell window. For example, if you extracted the ZIP directly to Downloads:
 
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\DesktopShortcutCleaner.ps1 -Action Install -Scope Personal
+```powershell
+Set-Location "$env:USERPROFILE\Downloads\desktop-shortcut-cleaner-1.0.3"
+```
 
-3. For the personal Desktop and Public Desktop:
+   Adjust the path if you chose a different extraction location. Verify the script exists and its SHA-256 hash matches the published, tested release:
 
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\DesktopShortcutCleaner.ps1 -Action Install -Scope Both
+```powershell
+(Get-FileHash -LiteralPath .\DesktopShortcutCleaner.ps1 -Algorithm SHA256).Hash
+```
 
-Use -Scope Public if only the Public task needs upgrading. Administrator access is required to register passwordless non-interactive tasks, even for the least-privilege Personal task. Do not sign in with a different administrator account, which would register the tasks for that account instead.
+   Expected SHA-256 for v1.0.3:
+
+```
+D12AE42279FB1522EEDAE42374B62E24F8B2DC4E81C8D3D3FFA837019D9A641B
+```
+
+   Inspect the source. If the hash does not match, stop and download the tagged release again. Do not run a substituted or modified script as administrator.
+
+4. Windows may mark the extracted script as downloaded from the Internet, even though it came from GitHub. That mark causes the normal RemoteSigned policy to reject an unsigned script. After checking the source and exact hash, use Microsoft's [Unblock-File](https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/unblock-file) command on **this verified file only**:
+
+```powershell
+Unblock-File -LiteralPath .\DesktopShortcutCleaner.ps1
+```
+
+   This removes the file's Internet-origin mark; it does not change execution policy, Smart App Control or other system security protections. Do not unblock an entire Downloads directory, use Bypass, or disable any protection. If Group Policy requires signed scripts or application control still blocks this verified script, stop and consult your administrator.
+
+5. Install or upgrade the desired scope using one of the following commands.
+
+   Personal Desktop only:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\DesktopShortcutCleaner.ps1 -Action Install -Scope Personal
+```
+
+   Personal and Public Desktops (recommended for a single-user administrator PC):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\DesktopShortcutCleaner.ps1 -Action Install -Scope Both
+```
+
+   Use `-Scope Public` if only the Public task needs installing or upgrading. Administrator access is required to register passwordless non-interactive tasks, even for the least-privilege Personal task. The `RemoteSigned` setting applies only to that one process.
+
+6. Open **Settings → Apps → Installed apps**, search for **Desktop Shortcut Cleaner**, and check the version. Personal and Public are separate entries. Lock (Win+L) and unlock Windows, then check that the installed tasks ran successfully:
+
+```powershell
+Get-ScheduledTask -TaskName 'Desktop Shortcut Cleaner*' | Get-ScheduledTaskInfo | Select-Object TaskName, LastRunTime, LastTaskResult
+```
+
+   LastTaskResult should be 0 after a successful run.
 
 The install command captures existing shortcut names as exceptions, then registers the two native event triggers. Subsequent installs preserve the existing allowlist, logs and quarantine, replace the script and refresh the same tasks in place. Version 1.0.2 replaces the v1.0.1 custom launcher with the native Windows PowerShell action; any previous unused launcher is not invoked. No new executable is built or distributed. Version 1.0.3 also registers each installed scope in Windows Settings. Rerun Install to upgrade without changing the existing allowlist or quarantine.
 
