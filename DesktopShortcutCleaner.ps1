@@ -1,24 +1,25 @@
-﻿# Desktop Shortcut Cleaner, v1.0.3
+﻿# Desktop Shortcut Cleaner, v1.1.0
 # SPDX-License-Identifier: MIT
-# Author: Ember Ash
+# Author: Ember Ash, an OpenAI Dot Assistant
 # Run in Windows PowerShell 5.1 or later. Only application .lnk files are eligible.
 [CmdletBinding()]
 param(
-    [ValidateSet('Install','Report','Clean','Allow','Restore','Uninstall','UninstallDialog','SelfTest')]
+    [ValidateSet('Install','Report','Clean','ListArchive','Restore','Uninstall','SelfTest')]
     [string]$Action = 'Report',
     [ValidateSet('Personal','Public','Both')]
     [string]$Scope = 'Personal',
-    [string]$Name,
     [string]$ArchiveId,
-    [ValidateSet('Keep','Restore','Purge')]
-    [string]$UninstallMode = 'Keep'
+    [switch]$Unattended,
+    [switch]$RestoreOnUninstall,
+    [switch]$UninstallDialog,
+    [string]$ExpectedUserSid
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$version = '1.0.3'
+$version = '1.1.0'
 $winPS = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 function Get-Paths([string]$Which) {
     if ($Which -eq 'Public') {
@@ -45,8 +46,16 @@ function New-SafeFolder([string]$Path) {
 function Get-Policy($Paths) {
     $file = Join-Path $Paths.Home 'allowlist.json'
     if (-not (Test-Path -LiteralPath $file)) { throw 'Not installed in this scope. Run Install first.' }
+    $item = Get-Item -LiteralPath $file -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe protected-shortcuts configuration.' }
     $policy = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
-    if ($policy.schema -ne 1) { throw 'Unsupported allowlist format.' }
+    if ($null -eq $policy -or $null -eq $policy.PSObject.Properties['schema'] -or $policy.schema -ne 1 -or
+        $null -eq $policy.PSObject.Properties['names'] -or $policy.names -isnot [Array]) { throw 'Invalid protected-shortcuts configuration. Expected schema 1 and a names array; no shortcuts were moved.' }
+    foreach ($filename in $policy.names) {
+        if ($filename -isnot [string]) { throw 'Invalid protected-shortcuts filename; no shortcuts were moved.' }
+        Assert-Leaf $filename
+        if ([IO.Path]::GetExtension($filename) -ine '.lnk') { throw 'Protected-shortcuts names must end in .lnk; no shortcuts were moved.' }
+    }
     return $policy
 }
 function Write-Policy($Paths, $Policy) {
@@ -92,10 +101,64 @@ function Write-Log($Paths, $Event) {
     $line = $record | ConvertTo-Json -Compress
     Add-Content -LiteralPath (Join-Path $Paths.Home 'events.jsonl') -Value $line -Encoding UTF8
 }
-function Invoke-Scan($Paths, [bool]$Move) {
+function Merge-IdenticalArchive($Paths, [string]$Id, $Entry) {
+    $q = Join-Path $Paths.Home 'Quarantine'
+    $new = Join-Path $q $Id
+    try {
+        Assert-SafeTree $new
+        $source = Join-Path $new 'shortcut.lnk'
+        $digest = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+        foreach ($prior in @(Get-ArchiveInventory $Paths | Where-Object {
+            $_.ArchiveId -ne $Id -and $_.Name -ieq $Entry.Name -and $_.Target -ieq $Entry.Target
+        })) {
+            $priorFile = Join-Path $q "$($prior.ArchiveId)\shortcut.lnk"
+            $stream = $null
+            try {
+                # Hold the surviving archive open without Delete or Write sharing until this finishes.
+                $stream = [IO.File]::Open($priorFile,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { $priorDigest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+                finally { $sha.Dispose() }
+                if ($priorDigest -ne $digest) { continue }
+                # Only delete the new duplicate, never either original Desktop path or an older archive.
+                Assert-SafeTree $new
+                if (@(Get-ChildItem -LiteralPath $new -Force).Count -ne 2) { throw 'Unexpected duplicate archive contents.' }
+                if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $digest) { throw 'Duplicate archive changed.' }
+                # Refresh the surviving copy's recency so a later identical recreation
+                # is considered newer than older, byte-distinct versions on recovery.
+                $priorMetadata = Join-Path (Split-Path -Parent $priorFile) 'metadata.json'
+                $meta = Get-Item -LiteralPath $priorMetadata -Force
+                if ($meta.PSIsContainer -or ($meta.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe surviving metadata.' }
+                $record = Get-Content -LiteralPath $priorMetadata -Raw | ConvertFrom-Json
+                if ($record.scope -ne $Paths.Scope -or $record.name -ine $Entry.Name -or $record.target -ine $Entry.Target) { throw 'Surviving metadata changed.' }
+                $record | Add-Member -NotePropertyName lastSeenUtc -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
+                $tmp = Join-Path (Split-Path -Parent $priorFile) ([guid]::NewGuid().ToString()+'.tmp')
+                [IO.File]::WriteAllText($tmp,($record|ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
+                $backup = Join-Path (Split-Path -Parent $priorFile) ([guid]::NewGuid().ToString()+'.bak')
+                [IO.File]::Replace($tmp,$priorMetadata,$backup)
+                Remove-Item -LiteralPath $backup -Force
+
+                Remove-Item -LiteralPath $source -Force
+                Remove-Item -LiteralPath (Join-Path $new 'metadata.json') -Force
+                Remove-Item -LiteralPath $new -Force
+                return $prior.ArchiveId
+            } finally { if ($null -ne $stream) { $stream.Dispose() } }
+        }
+    } catch { Write-Warning "Could not merge duplicate archive $Id; retaining recovery data: $($_.Exception.Message)" }
+    return $null
+}
+function Invoke-Scan($Paths, [bool]$Move, [object[]]$ApprovedEntries) {
     Assert-SafeFolder $Paths.Home
     $policy = Get-Policy $Paths
     $candidates = @(Get-Candidates $Paths $policy)
+    if ($PSBoundParameters.ContainsKey('ApprovedEntries')) {
+        $candidates = @($candidates | Where-Object {
+            $entry = $_
+            @($ApprovedEntries | Where-Object {
+                $_.Name -ieq $entry.Name -and $_.Source -ieq $entry.Source -and $_.Target -ieq $entry.Target
+            }).Count -gt 0
+        })
+    }
     if (-not $Move) { return $candidates }
     $q = Join-Path $Paths.Home 'Quarantine'
     New-SafeFolder $q
@@ -116,7 +179,9 @@ function Invoke-Scan($Paths, [bool]$Move) {
             [IO.File]::WriteAllText((Join-Path $dest 'metadata.json'), ($record | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
             Move-Item -LiteralPath $src -Destination (Join-Path $dest 'shortcut.lnk')
             $moved++
-            Write-Log $Paths @{event='quarantined';name=$entry.Name;id=$id}
+            $survivor = Merge-IdenticalArchive $Paths $id $entry
+            if ($survivor) { Write-Log $Paths @{event='duplicate-quarantined';name=$entry.Name;id=$survivor} }
+            else { Write-Log $Paths @{event='quarantined';name=$entry.Name;id=$id} }
         } catch { Write-Warning "Skipped shortcut $($entry.Name): $($_.Exception.Message)" }
     }
     Write-Log $Paths @{event='scan';name=$null;id=$null}
@@ -129,8 +194,9 @@ function Add-Allow($Paths, [string]$Filename) {
     $p.names = @(@($p.names) + $Filename | Sort-Object -Unique)
     Write-Policy $Paths $p
 }
-function Restore-Shortcut($Paths, [string]$Id) {
+function Get-RestoreCandidate($Paths, [string]$Id) {
     if ($Id -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { throw 'Specify the quarantine directory GUID.' }
+    Assert-SafeFolder $Paths.Home
     $q = Join-Path $Paths.Home 'Quarantine'
     Assert-SafeFolder $q
     $folder = Join-Path $q $Id
@@ -143,14 +209,47 @@ function Restore-Shortcut($Paths, [string]$Id) {
     if ([IO.Path]::GetExtension($m.name) -ine '.lnk') { throw 'Not a shortcut.' }
     $src = Join-Path $folder 'shortcut.lnk'
     $dest = Join-Path $Paths.Desktop $m.name
-    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw 'No archived shortcut found.' }
     $source = Get-Item -LiteralPath $src -Force
-    if ($source.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe archived shortcut.' }
-    if (Test-Path -LiteralPath $dest) { throw 'A file with that name already exists; nothing overwritten.' }
+    if ($source.PSIsContainer -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe archived shortcut.' }
     if ($Paths.Scope -eq 'Public') { Assert-SafeFolder $Paths.Desktop }
-    Add-Allow $Paths $m.name
-    Move-Item -LiteralPath $src -Destination $dest
-    Write-Log $Paths @{event='restored';name=$m.name;id=$Id}
+    $shell = New-Object -ComObject WScript.Shell
+    try { $target = Get-EligibleShortcut $source $Paths.Scope $shell }
+    finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    $status = 'Ready'
+    if (-not $target -or $target -ine $m.target) { $status = 'InvalidTarget' }
+    elseif (Test-Path -LiteralPath $dest) { $status = 'AlreadyExists' }
+    elseif (-not [IO.File]::Exists($target)) { $status = 'MissingTarget' }
+    else {
+        $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($target))
+        if ($drive.DriveType -notin @([IO.DriveType]::Fixed,[IO.DriveType]::Removable,[IO.DriveType]::Ram)) { $status = 'InvalidTarget' }
+    }
+    [pscustomobject]@{Name=$m.name;Source=$src;Destination=$dest;Target=$target;Status=$status;ArchiveId=$Id}
+}
+function Restore-Shortcut($Paths, [string]$Id, [bool]$Protect = $true) {
+    $item = Get-RestoreCandidate $Paths $Id
+    if ($item.Status -eq 'AlreadyExists') { throw 'A file with that name already exists; nothing overwritten.' }
+    if ($item.Status -ne 'Ready') { throw "The archived shortcut no longer points to an existing eligible local application: $($item.Name). Nothing restored." }
+    # A non-overwriting move. Do not change the policy until the target is validated.
+    if ($Protect) { Add-Allow $Paths $item.Name }
+    [IO.File]::Move($item.Source,$item.Destination)
+    Write-Log $Paths @{event='restored';name=$item.Name;id=$Id}
+}
+function Restore-ForUninstall($Paths) {
+    if (-not (Test-Path -LiteralPath $Paths.Home)) { return }
+    $restoredNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $restoredCount = 0
+    $archives = @(Get-ArchiveInventory $Paths | Sort-Object @{Expression={[DateTimeOffset]::Parse($_.QuarantinedAtUtc,[Globalization.CultureInfo]::InvariantCulture)};Descending=$true})
+    foreach ($archive in $archives) {
+        if ($restoredNames.Contains($archive.Name)) { continue }
+        $item = Get-RestoreCandidate $Paths $archive.ArchiveId
+        if ($item.Status -eq 'AlreadyExists') { [void]$restoredNames.Add($archive.Name); continue }
+        if ($item.Status -ne 'Ready') { continue }
+        # Task has been removed, so no policy change is needed. A failure aborts before purge.
+        Restore-Shortcut $Paths $archive.ArchiveId $false
+        $restoredCount++
+        [void]$restoredNames.Add($archive.Name)
+    }
+    "Restored $restoredCount shortcut(s); obsolete or conflicting copies skipped."
 }
 function Get-TaskName([string]$Which) {
     if ($Which -eq 'Public') { return 'Desktop Shortcut Cleaner (Public)' }
@@ -191,12 +290,12 @@ function Get-UninstallKey([string]$Which) {
 function Register-UninstallEntry($Paths) {
     $key = Get-UninstallKey $Paths.Scope
     $installed = Join-Path $Paths.Home 'DesktopShortcutCleaner.ps1'
-    $command = ('"{0}" -NoLogo -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{1}" -Action UninstallDialog -Scope {2}' -f $winPS,$installed,$Paths.Scope)
+    $command = ('"{0}" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{1}" -Action Uninstall -Scope {2} -UninstallDialog' -f $winPS,$installed,$Paths.Scope)
     New-Item -Path $key -Force | Out-Null
     $values = [ordered]@{
         DisplayName = "Desktop Shortcut Cleaner ($($Paths.Scope))"
         DisplayVersion = $version
-        Publisher = 'Ember Ash'
+        Publisher = 'Ember Ash, an OpenAI Dot Assistant'
         InstallLocation = $Paths.Home
         UninstallString = $command
         URLInfoAbout = 'https://github.com/carstenknoch/desktop-shortcut-cleaner'
@@ -226,36 +325,6 @@ function Remove-SafeTree([string]$Path) {
     }
     Remove-Item -LiteralPath $Path -Force
 }
-function Restore-AllShortcuts($Paths) {
-    $q = Join-Path $Paths.Home 'Quarantine'
-    if (-not (Test-Path -LiteralPath $q)) { return }
-    Assert-SafeTree $q
-    $failed = @()
-    foreach ($entry in @(Get-ChildItem -LiteralPath $q -Force)) {
-        if (-not $entry.PSIsContainer -or $entry.Name -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
-            $failed += "Unrecognized archive: $($entry.Name)"
-            continue
-        }
-        $files = @(Get-ChildItem -LiteralPath $entry.FullName -Force)
-        if (@($files | Where-Object { $_.PSIsContainer -or $_.Name -notin @('metadata.json','shortcut.lnk') }).Count -gt 0) {
-            $failed += "Unexpected archive contents: $($entry.Name)"
-            continue
-        }
-        if (-not (Test-Path -LiteralPath (Join-Path $entry.FullName 'shortcut.lnk') -PathType Leaf)) {
-            # Prior restores leave metadata but no shortcut. Require a matching
-            # restore event; uncertain/incomplete archives are retained.
-            try {
-                $log = Join-Path $Paths.Home 'events.jsonl'
-                $restored = @(Get-Content -LiteralPath $log | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'restored' -and $_.id -eq $entry.Name })
-                if (-not $restored.Count) { throw 'No restoration record.' }
-            } catch { $failed += "Incomplete archive: $($entry.Name)" }
-            continue
-        }
-        try { Restore-Shortcut $Paths $entry.Name }
-        catch { $failed += "$($entry.Name): $($_.Exception.Message)" }
-    }
-    if ($failed.Count) { throw ("Some shortcuts could not be restored. Recovery data was retained:" + [Environment]::NewLine + ($failed -join [Environment]::NewLine)) }
-}
 function Remove-CleanerTask([string]$Which) {
     $service = New-Object -ComObject 'Schedule.Service'
     $service.Connect()
@@ -274,116 +343,322 @@ function Remove-CleanerTask([string]$Which) {
     }
     $folder.DeleteTask($name,0)
 }
-function Remove-CleanerStorage($Paths, [string]$Mode) {
+function Remove-CleanerStorage($Paths) {
     if (-not (Test-Path -LiteralPath $Paths.Home)) { return }
-    Assert-SafeFolder $Paths.Home
-    if ($Mode -in @('Restore','Purge')) { Assert-SafeTree $Paths.Home }
-    if ($Mode -eq 'Restore') {
-        $allowed = @('DesktopShortcutCleaner.ps1','DesktopShortcutCleanerLauncher.exe','allowlist.json','events.jsonl','Quarantine')
-        $unknown = @(Get-ChildItem -LiteralPath $Paths.Home -Force | Where-Object { $_.Name -notin $allowed })
-        if ($unknown.Count) { throw 'Unrecognized files in the cleaner directory. Review them first; recovery data retained.' }
-        Restore-AllShortcuts $Paths
+    Assert-SafeTree $Paths.Home
+    Remove-SafeTree $Paths.Home
+}
+function New-UninstallForm {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $form = New-Object Windows.Forms.Form
+    $form.Text = 'Desktop Shortcut Cleaner'
+    $form.StartPosition = 'CenterScreen'
+    $form.ClientSize = [Drawing.Size]::new(560,200)
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $label = New-Object Windows.Forms.Label
+    $label.Text = 'Uninstall removes the cleaner, its configuration and quarantine permanently. You may first restore shortcuts to applications that still exist. Obsolete shortcuts and names already on the desktop are skipped.'
+    $label.SetBounds(18,15,524,85)
+    $label.AutoSize = $false
+    $form.Controls.Add($label)
+    $plain = New-Object Windows.Forms.Button
+    $plain.Text = 'Uninstall'
+    $plain.SetBounds(195,120,145,35)
+    $plain.DialogResult = [Windows.Forms.DialogResult]::OK
+    $form.Controls.Add($plain)
+    $restore = New-Object Windows.Forms.Button
+    $restore.Text = 'Restore shortcuts and uninstall'
+    $restore.SetBounds(18,120,170,55)
+    $restore.DialogResult = [Windows.Forms.DialogResult]::Yes
+    $form.Controls.Add($restore)
+    $cancel = New-Object Windows.Forms.Button
+    $cancel.Text = 'Cancel'
+    $cancel.SetBounds(350,120,125,35)
+    $cancel.DialogResult = [Windows.Forms.DialogResult]::Cancel
+    $form.Controls.Add($cancel)
+    $form.AcceptButton = $plain
+    $form.CancelButton = $cancel
+    [pscustomobject]@{Form=$form;Plain=$plain;Restore=$restore;Cancel=$cancel;Intro=$label}
+}
+function Show-UninstallChoice {
+    $ui = New-UninstallForm
+    try { return $ui.Form.ShowDialog() }
+    finally { $ui.Form.Dispose() }
+}
+function Complete-Uninstall($Paths) {
+    Remove-CleanerStorage $Paths
+    $key = Get-UninstallKey $Paths.Scope
+    if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Force }
+    "Uninstalled $($Paths.Scope), including its configuration, logs and quarantine."
+}
+function Uninstall-Cleaner($Paths, [bool]$Restore = $false) {
+    if (Test-Path -LiteralPath $Paths.Home) { Assert-SafeTree $Paths.Home }
+    Remove-CleanerTask $Paths.Scope
+    if ($Restore) { Restore-ForUninstall $Paths }
+    Complete-Uninstall $Paths
+}
+function Assert-InstallIdentity([string]$ExpectedSid) {
+    $sid = $identity.User.Value
+    if ($ExpectedSid -and $ExpectedSid -ne $sid) {
+        throw "This process belongs to $($identity.Name), not the expected user SID. No installation was performed."
     }
-    if ($Mode -in @('Restore','Purge')) {
-        Remove-SafeTree $Paths.Home
-    } else {
-        foreach ($name in @('DesktopShortcutCleaner.ps1','DesktopShortcutCleanerLauncher.exe')) {
-            $file = Join-Path $Paths.Home $name
-            if (Test-Path -LiteralPath $file) {
-                $item = Get-Item -LiteralPath $file -Force
-                if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unexpected program file; not removed: $file" }
-                Remove-Item -LiteralPath $file -Force
+    # An over-the-shoulder UAC credential prompt can switch the profile.
+    # Verify the Explorer shell owner in this session before touching either scope.
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $owners = @(
+        Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" |
+            ForEach-Object {
+                $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid
+                if ($owner.ReturnValue -eq 0 -and $owner.Sid) { $owner.Sid }
+            } | Sort-Object -Unique
+    )
+    if ($owners.Count -gt 0 -and ($owners.Count -ne 1 -or $owners[0] -ne $sid)) {
+        throw 'The signed-in desktop user differs from the elevated process. Sign in as the intended administrator; do not enter another account''s credentials.'
+    }
+    if ($owners.Count -eq 0 -and -not $ExpectedSid) {
+        throw 'Cannot identify the desktop user. For a headless install, specify -ExpectedUserSid from the intended user''s whoami /user output.'
+    }
+}
+function Get-InstallInventory($Paths) {
+    # A missing or inaccessible Desktop is not an empty Desktop.
+    $folder = Get-Item -LiteralPath $Paths.Desktop -Force -ErrorAction Stop
+    if (-not $folder.PSIsContainer) { throw "Not a Desktop directory: $($Paths.Desktop)" }
+    if ($Paths.Scope -eq 'Public') { Assert-SafeFolder $Paths.Desktop }
+    $all = @(Get-ChildItem -LiteralPath $Paths.Desktop -Force -File -Filter '*.lnk' -ErrorAction Stop)
+    $eligible = @(Get-Candidates $Paths ([pscustomobject]@{schema=1;names=@()}))
+    [pscustomobject]@{ All=$all; Eligible=$eligible; Excluded=$all.Count-$eligible.Count }
+}
+function Get-InstallPlan($Paths, [bool]$Headless) {
+    if (Test-Path -LiteralPath $Paths.Home) { Assert-SafeFolder $Paths.Home }
+    $policyPath = Join-Path $Paths.Home 'allowlist.json'
+    $existing = Test-Path -LiteralPath $policyPath
+    if ($existing) {
+        $item = Get-Item -LiteralPath $policyPath -Force
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe allowlist: $policyPath" }
+    }
+    $previous = if ($existing) { Get-Policy $Paths } else { [pscustomobject]@{schema=1;names=@()} }
+    $inventory = Get-InstallInventory $Paths
+    # Standard upgrades never rewrite the allowlist, never perform a first scan,
+    # and never automatically protect previously unprotected names.
+    $selection = -not $Headless -and -not $existing
+    $desired = if ($Headless -and -not $existing) {
+        # Explicit unattended fresh-install mode retains the historic safe baseline.
+        [pscustomobject]@{schema=1;names=@($inventory.All | ForEach-Object Name)}
+    } else { $previous }
+    $policyHash = if ($existing) { (Get-FileHash -LiteralPath $policyPath).Hash } else { '' }
+    [pscustomobject]@{
+        Paths=$Paths; Existing=$existing; Previous=$previous; Inventory=$inventory
+        Selection=$selection; Desired=$desired; ToQuarantine=@(); PolicyHash=$policyHash
+    }
+}
+function Get-InstallRows($Plans) {
+    foreach ($plan in @($Plans | Where-Object Selection)) {
+        foreach ($candidate in @($plan.Inventory.Eligible | Sort-Object Name)) {
+            [pscustomobject]@{
+                Scope=$plan.Paths.Scope; Name=$candidate.Name; Target=$candidate.Target
+                Keep=$true; Eligible=$true; Candidate=$candidate
             }
         }
     }
 }
-function Uninstall-Cleaner($Paths,[string]$Mode) {
-    Remove-CleanerTask $Paths.Scope
-    # On failed restoration keep the entry and program so the user can retry.
-    Remove-CleanerStorage $Paths $Mode
-    $key = Get-UninstallKey $Paths.Scope
-    if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Force }
-    "Uninstalled $($Paths.Scope). Recovery-data choice: $Mode."
+function Set-InstallSelections($Plans, $Rows) {
+    foreach ($plan in @($Plans | Where-Object Selection)) {
+        $mine = @($Rows | Where-Object Scope -eq $plan.Paths.Scope)
+        $names = @($mine | Where-Object Keep | ForEach-Object { Assert-Leaf $_.Name; $_.Name })
+        $plan.Desired = [pscustomobject]@{schema=1;names=@($names | Sort-Object -Unique)}
+        $plan.ToQuarantine = @($mine | Where-Object { $_.Eligible -and -not $_.Keep } | ForEach-Object Candidate)
+    }
 }
-function Show-UninstallDialog($Paths) {
+function Assert-InstallPlanCurrent($Plan) {
+    $policyPath = Join-Path $Plan.Paths.Home 'allowlist.json'
+    $hasPolicy = Test-Path -LiteralPath $policyPath -PathType Leaf
+    if ($hasPolicy -ne $Plan.Existing) { throw "The $($Plan.Paths.Scope) protected-shortcuts list changed during setup. Start again." }
+    if ($hasPolicy -and (Get-FileHash -LiteralPath $policyPath).Hash -ne $Plan.PolicyHash) {
+        throw "The $($Plan.Paths.Scope) protected-shortcuts list changed during setup. Start again."
+    }
+    # Verify the complete reviewed set of eligible filenames and targets again
+    # before creating folders, saving preferences or moving anything.
+    if ($Plan.Selection) {
+        $fresh = Get-InstallInventory $Plan.Paths
+        $before = @($Plan.Inventory.Eligible | Sort-Object Name | ForEach-Object { $_.Name + '|' + $_.Target })
+        $after = @($fresh.Eligible | Sort-Object Name | ForEach-Object { $_.Name + '|' + $_.Target })
+        if ($before.Count -ne $after.Count -or ($before -join "|") -cne ($after -join "|")) {
+            throw "Eligible $($Plan.Paths.Scope) shortcuts changed during setup. Start again."
+        }
+    }
+}
+function New-InstallForm($Plans, $Rows) {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     $form = New-Object Windows.Forms.Form
-    $form.Text = "Uninstall Desktop Shortcut Cleaner ($($Paths.Scope))"
+    $form.Text = "Install Desktop Shortcut Cleaner"
     $form.StartPosition = 'CenterScreen'
-    $form.ClientSize = New-Object Drawing.Size(610,260)
-    $form.FormBorderStyle = 'FixedDialog'
-    $form.MaximizeBox = $false
-    $form.MinimizeBox = $false
+    $form.Size = New-Object Drawing.Size(1000,650)
+    $form.MinimumSize = New-Object Drawing.Size(800,500)
     $form.AutoScaleMode = 'Font'
     $form.Font = New-Object Drawing.Font('Segoe UI',10)
-    $title = New-Object Windows.Forms.Label
-    $title.Text = 'What should happen to your quarantined shortcuts and recovery data?'
-    $title.Location = New-Object Drawing.Point(18,18)
-    $title.Size = New-Object Drawing.Size(575,45)
-    $form.Controls.Add($title)
-    $options = @(
-        @('Keep','Remove the cleaner; keep quarantine, settings and logs.'),
-        @('Restore','Restore quarantined shortcuts, then remove all cleaner data.'),
-        @('Purge','Remove the cleaner and permanently discard all its data.')
-    )
-    $buttons = @()
-    for ($i=0;$i -lt $options.Count;$i++) {
-        $radio = New-Object Windows.Forms.RadioButton
-        $radio.Text = $options[$i][1]
-        $radio.Tag = $options[$i][0]
-        $radio.Location = New-Object Drawing.Point(18,(70 + 39*$i))
-        $radio.Size = New-Object Drawing.Size(570,34)
-        $form.Controls.Add($radio)
-        $buttons += $radio
+    $layout = New-Object Windows.Forms.TableLayoutPanel
+    $layout.Dock = 'Fill'
+    $layout.Padding = New-Object Windows.Forms.Padding(12)
+    $layout.ColumnCount = 1
+    $layout.RowCount = 4
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize')))
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize')))
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100)))
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize')))
+    $form.Controls.Add($layout)
+    $intro = New-Object Windows.Forms.Label
+    $intro.AutoSize = $true
+    $intro.Text = 'Select the application shortcuts you want to keep on your desktop. All other application shortcuts will be removed, including new ones created by applications in the future. Removed shortcuts are held in a local quarantine. On uninstall you can discard them permanently or restore shortcuts to applications that are still installed.' + [Environment]::NewLine + [Environment]::NewLine + 'Existing application shortcuts start selected; uncheck those you want removed now. The cleaner runs at sign-in and unlock. Documents, folder shortcuts, website links and unsupported shortcuts remain untouched.'
+    if (@($Plans.Paths.Scope) -contains 'Public') { $intro.Text += ' The Public Desktop is shared by all interactive users.' }
+    $intro.MaximumSize = New-Object Drawing.Size(900,0)
+    $layout.Controls.Add($intro,0,0)
+    $summary = New-Object Windows.Forms.Label
+    $summary.AutoSize = $true
+    $summary.Text = (@($Plans | ForEach-Object {
+        $prefix = "$($_.Paths.Scope): $($_.Paths.Desktop)"
+        if ($_.Selection) { "$prefix ($($_.Inventory.Eligible.Count) eligible, $($_.Inventory.Excluded) unsupported .lnk files left alone)" }
+        else { "$prefix (upgrade only; existing Keep list unchanged)" }
+    }) -join [Environment]::NewLine)
+    $summary.MaximumSize = New-Object Drawing.Size(900,0)
+    $layout.Controls.Add($summary,0,1)
+    $grid = New-Object Windows.Forms.DataGridView
+    $grid.Dock = 'Fill'
+    $grid.AllowUserToAddRows = $false
+    $grid.AllowUserToDeleteRows = $false
+    $grid.AllowUserToResizeRows = $false
+    $grid.RowHeadersVisible = $false
+    $grid.MultiSelect = $false
+    $grid.SelectionMode = 'FullRowSelect'
+    $grid.AutoSizeRowsMode = 'None'
+    $grid.RowTemplate.Height = 25
+    $keepCol = New-Object Windows.Forms.DataGridViewCheckBoxColumn
+    $keepCol.HeaderText = 'Keep'
+    $keepCol.Width = 60
+    $keepCol.SortMode = 'NotSortable'
+    [void]$grid.Columns.Add($keepCol)
+    foreach ($definition in @(@('Desktop',85),@('Shortcut',240),@('Application target',350))) {
+        $column = New-Object Windows.Forms.DataGridViewTextBoxColumn
+        $column.HeaderText = $definition[0]
+        $column.Width = $definition[1]
+        $column.ReadOnly = $true
+        $column.SortMode = 'NotSortable'
+        if ($definition[0] -eq 'Application target') { $column.AutoSizeMode = 'Fill' }
+        [void]$grid.Columns.Add($column)
     }
-    $buttons[0].Checked = $true
-    $ok = New-Object Windows.Forms.Button
-    $ok.Text = 'Uninstall'
-    $ok.Location = New-Object Drawing.Point(378,210)
-    $ok.Size = New-Object Drawing.Size(100,34)
-    $ok.DialogResult = [Windows.Forms.DialogResult]::OK
-    $form.Controls.Add($ok)
+    foreach ($row in @($Rows)) {
+        $idx = $grid.Rows.Add([bool]$row.Keep, $row.Scope, $row.Name, $row.Target)
+        $grid.Rows[$idx].Tag = $row
+    }
+    $grid.Add_CurrentCellDirtyStateChanged({
+        param($sender,$eventArgs)
+        if ($sender.IsCurrentCellDirty) { [void]$sender.CommitEdit([Windows.Forms.DataGridViewDataErrorContexts]::Commit) }
+    })
+    $layout.Controls.Add($grid,0,2)
+    $buttons = New-Object Windows.Forms.FlowLayoutPanel
+    $buttons.AutoSize = $true
+    $buttons.Dock = 'Fill'
+    $buttons.FlowDirection = 'RightToLeft'
     $cancel = New-Object Windows.Forms.Button
     $cancel.Text = 'Cancel'
-    $cancel.Location = New-Object Drawing.Point(490,210)
-    $cancel.Size = New-Object Drawing.Size(100,34)
+    $cancel.AutoSize = $true
     $cancel.DialogResult = [Windows.Forms.DialogResult]::Cancel
-    $form.Controls.Add($cancel)
-    $form.AcceptButton = $ok
+    $next = New-Object Windows.Forms.Button
+    $next.Text = 'Install'
+    $next.AutoSize = $true
+    $next.DialogResult = [Windows.Forms.DialogResult]::OK
+    $buttons.Controls.Add($cancel)
+    $buttons.Controls.Add($next)
+    $layout.Controls.Add($buttons,0,3)
     $form.CancelButton = $cancel
+    # Enter is deliberately not assigned an AcceptButton: user must select Install.
+    [pscustomobject]@{Form=$form;Grid=$grid;Next=$next;Cancel=$cancel;Intro=$intro}
+}
+function Read-InstallSelections($ReviewUi) {
+    [void]$ReviewUi.Grid.EndEdit()
+    foreach ($gridRow in $ReviewUi.Grid.Rows) {
+        $gridRow.Tag.Keep = [bool]$gridRow.Cells[0].Value
+    }
+}
+function Show-InstallSelection($Plans) {
+    $rows = @(Get-InstallRows $Plans)
+    $ui = New-InstallForm $Plans $rows
     try {
-        if ($form.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return }
-        $mode = ($buttons | Where-Object Checked).Tag
-        if ($mode -eq 'Purge') {
-            $confirm = [Windows.Forms.MessageBox]::Show('Permanently discard all quarantined shortcuts for this scope? This cannot be undone.','Confirm permanent deletion','YesNo','Warning','Button2')
-            if ($confirm -ne [Windows.Forms.DialogResult]::Yes) { return }
-        }
-        try {
-            Uninstall-Cleaner $Paths $mode | Out-Null
-            $msg = if ($mode -eq 'Keep') { "Uninstalled. Recovery files remain at: $($Paths.Home)" } else { 'Uninstalled successfully.' }
-            [void][Windows.Forms.MessageBox]::Show($msg,'Desktop Shortcut Cleaner','OK','Information')
-        } catch {
-            [void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'Uninstall not completed','OK','Warning')
-            throw
-        }
-    } finally { $form.Dispose() }
+        if ($ui.Form.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return $false }
+        Read-InstallSelections $ui
+        Set-InstallSelections $Plans $rows
+        return $true
+    } finally { $ui.Form.Dispose() }
 }
 
-function Install-Cleaner($Paths) {
+function Assert-PublicTaskOwner {
+    $task = Get-ScheduledTask -TaskName 'Desktop Shortcut Cleaner (Public)' -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($null -eq $task) { return }
+    $user = $task.Principal.UserId
+    $ownerSid = if ($user -match '^S-1-') { $user } else {
+        ([Security.Principal.NTAccount]::new($user)).Translate([Security.Principal.SecurityIdentifier]).Value
+    }
+    if ($ownerSid -ne $identity.User.Value) {
+        throw 'The Public Desktop task belongs to a different user. Sign in as its owner to upgrade it.'
+    }
+}
+function Apply-InstallSelection($Plan) {
+    if (-not $Plan.Selection) { throw 'A first-install selection is required.' }
+    $Paths = $Plan.Paths
+    Write-Policy $Paths $Plan.Desired
+    New-SafeFolder (Join-Path $Paths.Home 'Quarantine')
+    $moved = 0
+    if ($Plan.ToQuarantine.Count -gt 0) {
+        $scan = Invoke-Scan $Paths $true -ApprovedEntries $Plan.ToQuarantine
+        $moved = $scan.Quarantined
+        if ($moved -ne $Plan.ToQuarantine.Count) { Write-Warning "Only $moved of $($Plan.ToQuarantine.Count) approved shortcuts could be quarantined. See the logs/report." }
+    }
+    return $moved
+}
+function Get-ArchiveInventory($Paths) {
+    if (-not (Test-Path -LiteralPath $Paths.Home)) { return }
+    Assert-SafeFolder $Paths.Home
+    $q = Join-Path $Paths.Home 'Quarantine'
+    if (-not (Test-Path -LiteralPath $q)) { return }
+    Assert-SafeFolder $q
+    foreach ($folder in @(Get-ChildItem -LiteralPath $q -Directory -Force)) {
+        try {
+            if ($folder.Name -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { throw 'Unrecognized archive name.' }
+            Assert-SafeFolder $folder.FullName
+            $shortcutPath = Join-Path $folder.FullName 'shortcut.lnk'
+            if (-not (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) { continue } # Already restored or incomplete.
+            $shortcut = Get-Item -LiteralPath $shortcutPath -Force
+            $metaFile = Get-Item -LiteralPath (Join-Path $folder.FullName 'metadata.json') -Force
+            if ($metaFile.PSIsContainer -or ($metaFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($shortcut.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe archive file.' }
+            $m = Get-Content -LiteralPath $metaFile.FullName -Raw | ConvertFrom-Json
+            if ($m.schema -ne 1 -or $m.scope -ne $Paths.Scope) { throw 'Unexpected archive metadata.' }
+            Assert-Leaf $m.name
+            if ([IO.Path]::GetExtension($m.name) -ine '.lnk') { throw 'Not a shortcut.' }
+            $recency = if ($m.PSObject.Properties['lastSeenUtc']) { $m.lastSeenUtc } else { $m.utc }
+            $null = [DateTimeOffset]::Parse($recency,[Globalization.CultureInfo]::InvariantCulture)
+            [pscustomobject]@{Scope=$Paths.Scope;Name=$m.name;QuarantinedAtUtc=$recency;ArchiveId=$folder.Name;Target=$m.target}
+        } catch { Write-Warning "Skipped archive $($folder.Name): $($_.Exception.Message)" }
+    }
+}
+function Install-Cleaner($Plan, [string]$SourcePath = $PSCommandPath) {
+    $Paths = $Plan.Paths
     if (-not $isAdmin) { throw 'Installation requires Administrator PowerShell for the native non-interactive task. Sign in as the intended account.' }
     New-SafeFolder $Paths.Home
     $installed = Join-Path $Paths.Home 'DesktopShortcutCleaner.ps1'
-    if ($PSCommandPath -ine $installed) { Copy-Item -LiteralPath $PSCommandPath -Destination $installed -Force }
-    if (-not (Test-Path -LiteralPath (Join-Path $Paths.Home 'allowlist.json'))) {
-        # Preserve all existing .lnk filenames, including intentionally created ones.
-        $existing = @(Get-ChildItem -LiteralPath $Paths.Desktop -File -Force -Filter '*.lnk' | ForEach-Object Name)
-        Write-Policy $Paths ([pscustomobject]@{schema=1;names=$existing})
+    if (Test-Path -LiteralPath $installed) {
+        $item = Get-Item -LiteralPath $installed -Force
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe installed script: $installed" }
     }
+    if ($SourcePath -ine $installed) { Copy-Item -LiteralPath $SourcePath -Destination $installed -Force }
+    $moved = 0
+    if ($Plan.Selection) { $moved = Apply-InstallSelection $Plan }
+    elseif (-not $Plan.Existing) { Write-Policy $Paths $Plan.Desired }
     New-SafeFolder (Join-Path $Paths.Home 'Quarantine')
     Register-CleanerTask $Paths
     Register-UninstallEntry $Paths
-    [pscustomobject]@{Scope=$Paths.Scope;Version=$version;Task=(Get-TaskName $Paths.Scope);Preserved=@((Get-Policy $Paths).names).Count;Storage=$Paths.Home}
+    [pscustomobject]@{Scope=$Paths.Scope;Version=$version;Task=(Get-TaskName $Paths.Scope);Preserved=@((Get-Policy $Paths).names).Count;Quarantined=$moved;Storage=$Paths.Home}
 }
 function New-TestLink($Shell, [string]$File, [string]$Target) {
     $lnk = $Shell.CreateShortcut($File)
@@ -427,29 +702,68 @@ function Invoke-SelfTest {
         [pscustomobject]@{Result='PASS';Checks='report-only, quarantine, 7 preserved items, restore, allowlist, path guard';TestFolder=$root}
     } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
 }
+if (($RestoreOnUninstall -or $UninstallDialog) -and $Action -ne 'Uninstall') { throw 'Uninstall options require -Action Uninstall.' }
+if ($RestoreOnUninstall -and $UninstallDialog) { throw 'Choose either interactive or explicit restore uninstall.' }
 if ($Action -eq 'SelfTest') { Invoke-SelfTest; return }
 $scopes = if ($Scope -eq 'Both') { @('Personal','Public') } else { @($Scope) }
-if ($Scope -eq 'Both' -and $Action -in @('Restore','Allow','UninstallDialog')) { throw 'Choose Personal or Public for this action.' }
-# Elevate only the protected Public copy, not a user-writable script.
-if ($Action -eq 'UninstallDialog' -and $Scope -eq 'Public' -and -not $isAdmin) {
+if ($Scope -eq 'Both' -and $Action -eq 'Restore') { throw 'Choose Personal or Public for this action.' }
+# For Installed Apps removal of Public scope, request normal UAC only from
+# the protected installed copy; never elevate a user-writable script.
+if ($Action -eq 'Uninstall' -and $Scope -eq 'Public' -and -not $isAdmin) {
     $expected = Join-Path (Get-Paths 'Public').Home 'DesktopShortcutCleaner.ps1'
     if ($PSCommandPath -ine $expected) { throw 'Use Installed Apps or Administrator PowerShell for Public uninstall.' }
     Assert-SafeFolder (Split-Path -Parent $expected)
     $item = Get-Item -LiteralPath $expected -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe uninstaller location.' }
-    Start-Process -FilePath $winPS -Verb RunAs -ArgumentList ('-NoLogo -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Action UninstallDialog -Scope Public' -f $expected) -Wait -WindowStyle Hidden
+    $extra = if ($UninstallDialog) { ' -UninstallDialog' } elseif ($RestoreOnUninstall) { ' -RestoreOnUninstall' } else { '' }
+    $elevated = Start-Process -FilePath $winPS -Verb RunAs -ArgumentList ('-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Action Uninstall -Scope Public{1}' -f $expected,$extra) -Wait -PassThru -WindowStyle Hidden
+    if ($elevated.ExitCode -ne 0) { throw "Public uninstall failed (exit code $($elevated.ExitCode))." }
     return
 }
-if ($scopes -contains 'Public' -and $Action -ne 'Report' -and -not $isAdmin) { throw 'Public operations require Administrator PowerShell. Personal operations must run as the intended user.' }
+if ($scopes -contains 'Public' -and $Action -notin @('Report','ListArchive') -and -not $isAdmin) { throw 'Public operations require Administrator PowerShell. Personal operations must run as the intended user.' }
+if ($Action -eq 'Install') {
+    if (-not $isAdmin) { throw 'Installation requires Administrator PowerShell. Sign in as the intended user; do not use a different administrator account.' }
+    Assert-InstallIdentity $ExpectedUserSid
+    if ($scopes -contains 'Public') { Assert-PublicTaskOwner }
+    # Only new scopes show the one selection dialog; upgrade preserves policy.
+    $plans = @($scopes | ForEach-Object { Get-InstallPlan (Get-Paths $_) $Unattended.IsPresent })
+    if (@($plans | Where-Object Selection).Count -gt 0) {
+        if (-not (Show-InstallSelection $plans)) { 'Installation cancelled. Nothing changed.'; return }
+    }
+    foreach ($plan in $plans) { Assert-InstallPlanCurrent $plan }
+    foreach ($plan in $plans) { Install-Cleaner $plan }
+    return
+}
+if ($Action -eq 'Uninstall') {
+    if ($Unattended) { throw '-Unattended applies only to Install.' }
+    Assert-InstallIdentity $ExpectedUserSid
+    if ($scopes -contains 'Public') {
+        if ($PSCommandPath -ieq (Join-Path (Get-Paths 'Personal').Home 'DesktopShortcutCleaner.ps1')) { throw 'Use the protected installed Public copy in Administrator PowerShell for Public uninstall.' }
+        Assert-PublicTaskOwner
+    }
+    $pathsToRemove = @($scopes | ForEach-Object { Get-Paths $_ })
+    # Refuse unsafe storage before removing either scope.
+    foreach ($paths in $pathsToRemove) {
+        if (Test-Path -LiteralPath $paths.Home) { Assert-SafeTree $paths.Home }
+    }
+    $restore = $RestoreOnUninstall.IsPresent
+    if ($UninstallDialog) {
+        $choice = Show-UninstallChoice
+        if ($choice -notin @([Windows.Forms.DialogResult]::OK,[Windows.Forms.DialogResult]::Yes)) { 'Uninstall cancelled. Nothing changed.'; return }
+        $restore = $choice -eq [Windows.Forms.DialogResult]::Yes
+    }
+    foreach ($paths in $pathsToRemove) { Remove-CleanerTask $paths.Scope }
+    if ($restore) { foreach ($paths in $pathsToRemove) { Restore-ForUninstall $paths } }
+    foreach ($paths in $pathsToRemove) { Complete-Uninstall $paths }
+    return
+}
+if ($Unattended -or $ExpectedUserSid) { throw 'These options are valid only with -Action Install; ExpectedUserSid is also valid with Uninstall.' }
 foreach ($which in $scopes) {
     $paths = Get-Paths $which
     switch ($Action) {
-        'Install' { Install-Cleaner $paths }
         'Report' { Invoke-Scan $paths $false }
+        'ListArchive' { Get-ArchiveInventory $paths }
         'Clean' { Invoke-Scan $paths $true }
-        'Allow' { Add-Allow $paths $Name }
         'Restore' { Restore-Shortcut $paths $ArchiveId }
-        'Uninstall' { Uninstall-Cleaner $paths $UninstallMode }
-        'UninstallDialog' { Show-UninstallDialog $paths }
     }
 }

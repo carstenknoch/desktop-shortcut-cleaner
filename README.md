@@ -1,149 +1,141 @@
 # Desktop Shortcut Cleaner
 
-A tiny PowerShell utility for Windows: new application shortcuts are moved off the Desktop when you sign in or unlock the workstation. No service, polling, timer or external dependencies. The tasks run the Microsoft-signed Windows PowerShell executable directly in Task Scheduler's native non-interactive S4U mode, with no stored password, no custom launcher executable and no console window. Local files only; S4U cannot access network shares or EFS-encrypted files. The Windows signing and application-control policies remain active.
+**By Ember Ash, an OpenAI Dot Assistant.** Version 1.1.0.
 
-**By Ember Ash, an OpenAI Dot Assistant.** Version 1.0.3.
+A tiny PowerShell utility for Windows that removes unprotected application shortcuts from the Desktop at sign-in or workstation unlock. It runs only on those events: no background service, polling, timer, third-party executable or network access. The Microsoft-signed Windows PowerShell executable runs directly in Task Scheduler's non-interactive S4U mode, without a stored password or console window.
 
 ## What it does
 
-- Uses Windows' actual known-folder locations, including redirected personal Desktops.
-- Scans the top level only. Preserves all existing shortcut filenames on first installation.
-- Considers only new .lnk files with direct, local .exe targets outside the Windows system directory. It does not run the shortcut or its target.
-- Leaves documents, pictures, directories, web shortcuts (.url), folder and document links, Windows launchers, offline files, ambiguous links and explicit symbolic links alone.
-- Moves selected shortcuts to a local recoverable quarantine, with metadata and an event log. Nothing is permanently deleted.
-- Runs separate Personal (standard privilege) and optional Public (highest privileges) scheduled tasks at **logon and workstation unlock** only. Neither wakes the PC or polls in the background. The Public task is scoped to Public Desktop and its installed script/configuration are under Program Files.
-
-Windows shortcuts do not reliably identify whether they were created by an installer or by you. Therefore a newly created deliberate application shortcut is also eligible. Use the allowlist to protect it. The cleaner deliberately does not cover every possible shortcut type.
+- On first install, a single dialog lists current supported application shortcuts. Check **Keep** for those that should stay. Existing items start checked for safety. Uncheck any you want removed now, then click **Install**. Cancel changes nothing.
+- Unchecked eligible shortcuts and future unprotected eligible shortcuts are moved to local quarantine. The protected list is matched by filename, case-insensitively, separately for Personal and Public Desktop.
+- Only top-level `.lnk` shortcuts to direct, local `.exe` targets outside the Windows system directory are eligible. Documents, folders, website links, Windows launchers, ambiguous/ineligible shortcuts and other files stay untouched.
+- Windows does not reliably distinguish an installer-created shortcut from one you made. A new direct application shortcut you create yourself is also eligible unless protected.
+- The optional Public task affects the shared Public Desktop; install it only if that is appropriate for every interactive user.
+- Uninstalling permanently deletes all cleaner data, including quarantine. You may first restore at most one recent valid shortcut per original filename, or remove everything without restoring.
 
 ## Install or upgrade (Windows 11)
 
-1. Open the [v1.0.3 release](https://github.com/carstenknoch/desktop-shortcut-cleaner/releases/tag/v1.0.3). Under **Assets**, download **Source code (zip)**. In File Explorer, right-click the ZIP and select **Extract All…**. Open the extracted folder containing `DesktopShortcutCleaner.ps1`.
-2. In the Windows Start menu, search for **Windows PowerShell**, choose **Run as administrator**, and approve the UAC prompt while signed in as the intended user (do not use a different administrator account).
-3. Change to the extracted folder in the administrator PowerShell window. For example, if you extracted the ZIP directly to Downloads:
+1. Download the **Source code (zip)** asset from the [v1.1.0 release](https://github.com/carstenknoch/desktop-shortcut-cleaner/releases/tag/v1.1.0). Right-click the ZIP in File Explorer, choose **Extract All…**, and open the extracted folder.
+2. Search for **Windows PowerShell** in Start. Choose **Run as administrator** and approve UAC as the intended user, not a different administrator account.
+3. Change to the extracted folder (adjust if necessary):
 
 ```powershell
-Set-Location "$env:USERPROFILE\Downloads\desktop-shortcut-cleaner-1.0.3"
-```
-
-   Adjust the path if you chose a different extraction location. Verify the script exists and its SHA-256 hash matches the published, tested release:
-
-```powershell
+Set-Location "$env:USERPROFILE\Downloads\desktop-shortcut-cleaner-1.1.0"
 (Get-FileHash -LiteralPath .\DesktopShortcutCleaner.ps1 -Algorithm SHA256).Hash
 ```
 
-   Expected SHA-256 for v1.0.3:
+Expected SHA-256:
 
 ```
-D12AE42279FB1522EEDAE42374B62E24F8B2DC4E81C8D3D3FFA837019D9A641B
+29125F7F8A3CEED186658C1AB995DE90C73C5DD4872270DE38EC64DF2DE406E5
 ```
 
-   Inspect the source. If the hash does not match, stop and download the tagged release again. Do not run a substituted or modified script as administrator.
-
-4. Windows may mark the extracted script as downloaded from the Internet, even though it came from GitHub. That mark causes the normal RemoteSigned policy to reject an unsigned script. After checking the source and exact hash, use Microsoft's [Unblock-File](https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/unblock-file) command on **this verified file only**:
+Inspect the source and verify this hash. If it differs, stop and download the tagged release again. Windows may mark downloaded scripts as Internet-origin. After verifying this individual file, remove that mark:
 
 ```powershell
 Unblock-File -LiteralPath .\DesktopShortcutCleaner.ps1
 ```
 
-   This removes the file's Internet-origin mark; it does not change execution policy, Smart App Control or other system security protections. Do not unblock an entire Downloads directory, use Bypass, or disable any protection. If Group Policy requires signed scripts or application control still blocks this verified script, stop and consult your administrator.
+This does not change the system's execution policy or application control. Do not unblock an entire Downloads folder, use Bypass, or disable security protections. If the verified script is blocked by company policy, consult your administrator.
 
-5. Install or upgrade the desired scope using one of the following commands.
-
-   Personal Desktop only:
+4. Install both Personal and Public Desktop cleaning (recommended for a personal, single-user administrator PC):
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\DesktopShortcutCleaner.ps1 -Action Install -Scope Personal
+powershell.exe -NoProfile -STA -ExecutionPolicy RemoteSigned -File .\DesktopShortcutCleaner.ps1 -Action Install -Scope Both
 ```
 
-   Personal and Public Desktops (recommended for a single-user administrator PC):
+For only Personal Desktop, use `-Scope Personal`. For Public Desktop only, use `-Scope Public`. Administrator privileges are needed to register the non-interactive scheduled tasks. The installer verifies the elevated account belongs to the intended desktop user. It does not change machine-wide execution policy or security settings.
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\DesktopShortcutCleaner.ps1 -Action Install -Scope Both
-```
+5. On first install, the selection dialog says:
 
-   Use `-Scope Public` if only the Public task needs installing or upgrading. Administrator access is required to register passwordless non-interactive tasks, even for the least-privilege Personal task. The `RemoteSigned` setting applies only to that one process.
+> Select the application shortcuts you want to keep on your desktop. All other application shortcuts will be removed, including new ones created by applications in the future. Removed shortcuts are held in a local quarantine. On uninstall you can discard them permanently or restore shortcuts to applications that are still installed.
 
-6. Open **Settings → Apps → Installed apps**, search for **Desktop Shortcut Cleaner**, and check the version. Personal and Public are separate entries. Lock (Win+L) and unlock Windows, then check that the installed tasks ran successfully:
+Existing supported application shortcuts start selected. Uncheck any you want moved to quarantine immediately. Select **Install** to save the protected list, quarantine unchecked app shortcuts, register the selected tasks and add separate Installed Apps entries. Documents, folder shortcuts, website links and other unsupported shortcuts are unaffected. If your selection or inventory changes externally before it is applied, setup stops so you can start again.
+
+6. Check **Settings → Apps → Installed apps** for Desktop Shortcut Cleaner (Personal) and optionally (Public). Lock and unlock Windows, then verify the task results:
 
 ```powershell
 Get-ScheduledTask -TaskName 'Desktop Shortcut Cleaner*' | Get-ScheduledTaskInfo | Select-Object TaskName, LastRunTime, LastTaskResult
 ```
 
-   LastTaskResult should be 0 after a successful run.
+A successful task has LastTaskResult 0. The script is copied to its installed location, so you may delete the downloaded ZIP and extracted folder after verifying installation.
 
-**After installation:** the downloaded/extracted release folder is only the temporary installation source. The installer copies the script into `%LOCALAPPDATA%\DesktopShortcutCleaner` (Personal) or `%ProgramFiles%\DesktopShortcutCleaner` (Public). Scheduled tasks and Installed Apps uninstallation reference those installed copies, not Downloads. After verification, you can delete the ZIP and extracted folder. If you ever need the standalone recovery commands after uninstalling, simply download the corresponding release again.
+**Upgrade:** Download and verify the new release, then repeat the same Install command. Existing protected lists, quarantine and logs are preserved; no selection dialog or first cleanup is shown for already installed scopes. Adding an uninstalled scope offers the dialog only for that new scope.
 
-The install command captures existing shortcut names as exceptions, then registers the two native event triggers. Subsequent installs preserve the existing allowlist, logs and quarantine, replace the script and refresh the same tasks in place. Version 1.0.2 replaces the v1.0.1 custom launcher with the native Windows PowerShell action; any previous unused launcher is not invoked. No new executable is built or distributed. Version 1.0.3 also registers each installed scope in Windows Settings. Rerun Install to upgrade without changing the existing allowlist or quarantine.
+**Advanced unattended installation:** Append `-Unattended` to use the historical conservative baseline (all existing `.lnk` filenames are protected on first install). A headless install with no interactive Explorer shell needs `-ExpectedUserSid` set to the intended user's SID from `whoami /user`, obtained as that user before elevation. Standard upgrades preserve the existing config in either mode.
 
-The scheduled action requests RemoteSigned for that one PowerShell process. If your system's application-control or PowerShell policy blocks this script, stop and consult the administrator rather than bypass the protection. The installer does not change any signing, antivirus, application-control or machine-level execution policy.
+## Protected shortcuts (advanced)
 
-## Review, manually run, exceptions and restoration
+The lists are plain JSON files:
 
-You can run the following commands from any PowerShell directory. They use the installed Personal copy, so the downloaded release folder is not needed.
+- Personal: `%LOCALAPPDATA%\DesktopShortcutCleaner\allowlist.json`
+- Public: `%ProgramFiles%\DesktopShortcutCleaner\allowlist.json`
 
-Run a no-changes report:
+To edit the Personal list, open it using ordinary Windows PowerShell:
 
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Report -Scope Personal
+```powershell
+notepad "$env:LOCALAPPDATA\DesktopShortcutCleaner\allowlist.json"
+```
 
-To run a scan immediately:
+For the Public list, open **Administrator Windows PowerShell** as the intended user:
 
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Clean -Scope Personal
+```powershell
+notepad "$env:ProgramFiles\DesktopShortcutCleaner\allowlist.json"
+```
 
-Protect a filename before creating it:
+Example file:
 
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Allow -Scope Personal -Name "My App.lnk"
+```json
+{
+  "schema": 1,
+  "names": [
+    "Logi Tune.lnk",
+    "My App.lnk"
+  ]
+}
+```
 
-Personal storage: %LOCALAPPDATA%\DesktopShortcutCleaner
-Public storage: %ProgramFiles%\DesktopShortcutCleaner
-
-Each Quarantine subdirectory is named with a GUID and contains metadata.json and shortcut.lnk. Inspect metadata.json for the original filename. Restore a particular one (replace the GUID):
-
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Restore -Scope Personal -ArchiveId "00000000-0000-0000-0000-000000000000"
-
-Restore refuses to overwrite an existing name, and adds the restored name to the allowlist automatically. The event log records scans, quarantines and restores. For the Public scope, open Administrator PowerShell and use the installed Public script at `"$env:ProgramFiles\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1"` with `-Scope Public` instead. Do not elevate the user-writable Personal copy to operate on Public scope.
+Add or remove exact `.lnk` filenames (not full paths or application executable names). Filenames are matched case-insensitively. Keep valid JSON, including commas between entries, and leave schema set to 1. To protect nothing, set `names` to `[]`. Removing a name makes a matching current or future application shortcut eligible at the next sign-in or unlock. A malformed config stops the scan rather than treating it as an empty list. Do not change the permissions on the protected Public installation folder, which is under Program Files and writable only with appropriate administrator access.
 
 ## Uninstall
 
-In Windows 11, open **Settings → Apps → Installed apps** and search for **Desktop Shortcut Cleaner**. Personal and Public are separate entries because they belong to different Windows security scopes. Select the three-dot menu on the relevant entry and choose **Uninstall**. If both scopes are installed, uninstall both entries to remove the entire utility. Public removal requires administrator approval.
+In Windows 11, go to **Settings → Apps → Installed apps**, find **Desktop Shortcut Cleaner**, choose the three-dot menu, and select **Uninstall**. Personal and Public are separate entries. Remove both to uninstall the entire utility if both are installed. Public removal requires normal Windows administrator approval.
 
-The removal dialog offers three choices:
+**Uninstalling permanently removes the selected scope's scheduled task, installed program, protected-shortcuts list, logs and entire local quarantine.** The uninstall dialog offers two choices: **Uninstall** (default, discard everything without restoring), or **Restore shortcuts and uninstall**. The latter restores at most one most recent valid archived shortcut for each original filename in that scope, only when its local application executable still exists and no file with that name is already on the desktop. Any remaining quarantine is permanently discarded. An unexpected restoration error stops uninstall before quarantine is purged; retry after resolving the error. Cancel changes nothing. If the cleaner finds unsafe reparse points in its dedicated storage, it refuses to remove that storage rather than follow them.
 
-1. **Keep recovery data (default):** remove the task, Installed Apps entry and program files; retain the allowlist, event log and quarantined shortcuts.
-2. **Restore and remove:** return all recoverable shortcuts to their current scope's Desktop, then remove all cleaner data. Existing filenames are never overwritten. A conflicting name or other restore failure stops data deletion; the task is removed, and the remaining files and uninstall entry are retained so you can retry.
-3. **Permanently discard:** remove the task, entry and entire dedicated cleaner folder, including quarantine, with an additional irreversible-deletion confirmation. No restored shortcuts are created.
-
-Cancel closes the dialog without changing anything. Storage containing unexpected reparse points is not recursively removed. Keep-mode recovery is possible using the downloaded release script's Restore command on an archived GUID, or by reinstalling; existing recovery data is preserved on upgrade.
-
-For command-line removal, use the installed script directly from any PowerShell directory. No download folder is required.
+Command line (same permanent removal; no downloaded folder required):
 
 Personal:
 
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Uninstall -Scope Personal
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Uninstall -Scope Personal
+```
 
-Public (Administrator PowerShell):
+Public or both scopes (Administrator Windows PowerShell as the intended user):
 
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:ProgramFiles\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Uninstall -Scope Public
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:ProgramFiles\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Uninstall -Scope Both
+```
 
-Both scopes, if Public is installed (Administrator PowerShell, signed in as the intended user):
+Append `-RestoreOnUninstall` to either command to request the same target-checked recovery before removing everything. Use `-Scope Public` to remove only Public. Do not elevate the user-writable Personal script for Public operations.
 
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:ProgramFiles\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Uninstall -Scope Both
+## Troubleshooting (advanced command line)
 
-The default is Keep. Append -UninstallMode Restore to restore and remove all cleaner data, or explicitly append -UninstallMode Purge to permanently discard everything in that scope (the command-line flag itself is the user's explicit choice, with no graphical confirmation). Select the scope carefully. To see the same interactive dialogue, use -Action UninstallDialog with one scope. Public operations should use the Public script, not an elevated Personal script. If you opted to keep recovery data after uninstalling, simply redownload and verify the tagged release script when you wish to recover it; the installed script itself will have been removed.
+Inspect the next scan without moving anything:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action Report -Scope Personal
+```
+
+Replace `Report` with `Clean` to run the scan immediately. Use the protected Program Files script and administrator PowerShell for Public cleaning. Logs are in `events.jsonl` alongside each config. Quarantine folders contain the original `shortcut.lnk` and `metadata.json`, with one GUID folder for each distinct archived copy. Exact byte-identical recreations of the same filename, scope and target are deduplicated after moving into quarantine; distinct versions are retained. The archived copy records the last-seen time. Existing historical copies are not purged retroactively. For an occasional manual recovery while installed, `-Action ListArchive -Scope Personal` lists archived shortcut IDs; `-Action Restore -Scope Personal -ArchiveId <GUID>` returns a selected shortcut only when its actual local application executable still exists, without overwriting anything, and adds its filename to the protected list. These are optional individual command-line recovery operations while the utility is installed. Public restore requires the protected Public script in administrator PowerShell. All remaining archives disappear permanently at uninstall.
 
 ## Tests
 
-    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\DesktopShortcutCleaner\DesktopShortcutCleaner.ps1" -Action SelfTest
+Run the verified script with `-Action SelfTest` to test quarantining and recovery in a unique synthetic test directory. The release additionally provides `Test-Install.ps1` and `Test-Uninstall.ps1` for developer regression testing; these scripts are not installed.
 
-If only Public is installed, use the installed Public copy instead. Alternatively, run SelfTest from a freshly downloaded and verified release.
+- `Test-Install.ps1` SHA-256: `5569CA5BA647258F63A77366BE38F78BBB10CBD05EDB35087E4B835ED9468D35`
+- `Test-Uninstall.ps1` SHA-256: `2C356199142756BA492375D8BC72F89D4F16143F1D9ECE3E40F2767924F759BF`
 
-Runs isolated tests in a newly generated temporary folder (retained for inspection): report-only, quarantining a synthetic app shortcut, preserving seven other items and the existing allowlist, restoring a shortcut with an exception, and rejecting a path traversal. Nothing is written into the real Desktop by this test.
-
-For developer regression testing, download and verify the tagged release again if necessary; `Test-Uninstall.ps1` is a separate test harness, not installed with the cleaner. Run it from the extracted release folder using Windows PowerShell. Its v1.0.3 SHA-256 is `C358AEEF13FF0F9F537AEA561543DF75629526AC6460A9B33A16CCA68C006A5B`. Inspect and verify it before unblocking that individual file, just as with the installer. It creates unique synthetic shortcuts, a disabled test-only task and a temporary test registry entry; the task and entry are removed. Fixture folders are retained for inspection. Tests cover Keep, Restore, Purge, conflicting filenames, previously restored archives, unexpected files, reparse-point refusal, task removal/idempotence, registry values and the three dialog controls. No real desktop or installed cleaner data is used.
-
-On Windows 11, both v1.0.2 S4U tasks were installed and manually exercised through Task Scheduler: the synthetic shortcuts disappeared from the real personal and Public Desktops, both quarantine checksums matched exactly, and both tasks completed with result code 0. The task definitions use native SessionUnlock and Logon triggers, S4U logon and the signed Windows PowerShell process, not the v1.0.1 unsigned launcher. The previous launcher had been blocked by a laptop's Windows Code Integrity policy; no security policy was changed to resolve that. The replacement was then installed on the laptop with the original signing policy unchanged; a real workstation unlock ran both tasks successfully at the same time, each returning result code 0.
-
-## Limitations
-
-No way to distinguish manually created versus installer-created app shortcuts with certainty. Existing exceptions are by filename, and anything with the same filename remains protected. Non-executable shortcuts and system launchers are intentionally not moved. The Public Desktop is shared by all interactive users; do not enable Public scope where other users expect new shortcuts to stay. Quarantine and logs are local, and are retained by the default uninstaller choice.
+Verify and inspect the tests before individually unblocking them, as above. Both tests use isolated synthetic fixtures and test-only registry entries, not actual Desktop data. The install test exercises the one dialog's controls, selected/unselected and cancellation, first cleanup, same-policy upgrade, malformed-config protection and manual edits. The uninstall test uses genuine disabled test-only tasks and their test-only entries, exercises both choices, validates most recent valid restoration, obsolete-target refusal, and no overwrite, and proves full dedicated storage removal without disturbing unrelated files. The install test also verifies identical recreations are deduplicated and genuinely different copies remain archived. It also tests refusal to follow unsafe reparse points. The original production S4U task mechanism remains unchanged; these were previously verified on Windows 11 desktop and laptop with no security policy changes. A fresh interactive installation on Windows 11 was verified with disposable shortcuts: the single selection dialog applied the selected policy, both Installed Apps entries were registered, both scheduled tasks returned 0, and recreating a byte-identical shortcut was quarantined without creating another archive. The two uninstall choices were verified using real test-only task and registry entries in isolated fixtures.
 
 MIT license.
